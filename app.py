@@ -1,7 +1,9 @@
 import streamlit as st
 import gspread
+import requests
+from bs4 import BeautifulSoup
 from google.oauth2.service_account import Credentials
-from google import genai  # New import for the LLM
+from google import genai
 from datetime import datetime
 
 # --- Google Sheets Setup ---------------------------------------------------
@@ -18,17 +20,44 @@ def get_sheet():
     return client.open("Daf-Daz-JobSearch").sheet1
 
 # --- Gemini LLM Setup ------------------------------------------------------
-# The API key is read from Streamlit secrets.
-# Get a free key from https://aistudio.google.com/
 def get_gemini_client():
-    """Create a Gemini API client using the key from Streamlit secrets."""
     return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
+# --- Web Page Fetcher ------------------------------------------------------
+def fetch_page_text(url: str, max_chars: int = 15000) -> str:
+    """Download a web page and return its visible text (trimmed)."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0 Safari/537.36"
+        )
+    }
+    response = requests.get(url, headers=headers, timeout=15)
+    response.raise_for_status()
+
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    # Remove scripts/styles/nav so we only send meaningful text
+    for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "aside"]):
+        tag.decompose()
+
+    text = soup.get_text(separator="\n")
+    # Collapse blank lines
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    text = "\n".join(lines)
+
+    # Trim to avoid blowing up token limits
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n\n[... content truncated ...]"
+
+    return text
+
 # --- Streamlit UI ----------------------------------------------------------
-st.title("📝 Text Store & Recall + AI Assistant")
+st.title("📝 Text Store & Recall + Web Page Summarizer")
 
 # =========================================================================
-# SECTION 1: Your existing Google Sheet functionality
+# SECTION 1: Google Sheet functionality
 # =========================================================================
 try:
     sheet = get_sheet()
@@ -58,25 +87,55 @@ except Exception as e:
 st.divider()
 
 # =========================================================================
-# SECTION 2: New AI (Gemini) Assistant
+# SECTION 2: Web Page → LLM
 # =========================================================================
-st.subheader("🤖 Ask a Free LLM (Google Gemini)")
+st.subheader("🤖 Summarize / Ask About a Web Page (Google Gemini)")
 
 try:
     gemini_client = get_gemini_client()
 
-    llm_input = st.text_area("Enter your prompt for the AI:", key="llm_input")
-    if st.button("✨ Get AI Response"):
-        if llm_input.strip():
-            with st.spinner("Thinking..."):
-                response = gemini_client.models.generate_content(
-                    model="gemini-3.5-flash-lite",  # Free-tier model
-                    contents=llm_input
-                )
-            st.success("AI Response:")
-            st.write(response.text)
+    url_input = st.text_input("Enter a web page URL:", key="url_input")
+    prompt_input = st.text_area(
+        "Prompt (what do you want to know about the page?):",
+        value="Summarize the main points of this page in 5 bullet points.",
+        key="prompt_input",
+    )
+
+    if st.button("✨ Fetch Page & Ask AI"):
+        if not url_input.strip():
+            st.warning("Please enter a URL.")
+        elif not prompt_input.strip():
+            st.warning("Please enter a prompt.")
         else:
-            st.warning("Please enter a prompt before asking the AI.")
+            try:
+                with st.spinner("Fetching page..."):
+                    page_text = fetch_page_text(url_input)
+
+                if not page_text.strip():
+                    st.warning("The page was fetched but no readable text was found.")
+                else:
+                    with st.spinner("Asking Gemini..."):
+                        full_prompt = (
+                            f"{prompt_input}\n\n"
+                            f"--- WEB PAGE CONTENT START ---\n"
+                            f"{page_text}\n"
+                            f"--- WEB PAGE CONTENT END ---"
+                        )
+                        response = gemini_client.models.generate_content(
+                            model="gemini-2.0-flash",
+                            contents=full_prompt,
+                        )
+
+                    st.success("AI Response:")
+                    st.write(response.text)
+
+                    with st.expander("🔍 View extracted page text"):
+                        st.text(page_text)
+
+            except requests.exceptions.RequestException as e:
+                st.error(f"Could not fetch the page: {e}")
+            except Exception as e:
+                st.error(f"Something went wrong: {e}")
 
 except Exception as e:
     st.error(f"Gemini API connection failed: {e}")
