@@ -122,7 +122,7 @@ try:
                             f"--- WEB PAGE CONTENT END ---"
                         )
                         response = gemini_client.models.generate_content(
-                            model="gemini-2.0-flash",
+                            model="gemini-3.5-flash-lite",
                             contents=full_prompt,
                         )
 
