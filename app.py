@@ -15,7 +15,7 @@ def get_sheet():
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     client = gspread.authorize(creds)
     # Replace with your sheet name (the tab name inside the spreadsheet)
-    return client.open("MyStreamlitSheet").sheet1
+    return client.open("Daf-Daz-JobSearch").sheet1
 
 # --- Streamlit UI ----------------------------------------------------------
 st.title("📝 Text Store & Recall")
