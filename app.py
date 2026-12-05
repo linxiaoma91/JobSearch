@@ -70,7 +70,7 @@ try:
         if llm_input.strip():
             with st.spinner("Thinking..."):
                 response = gemini_client.models.generate_content(
-                    model="gemini-1.5-flash",  # Free-tier model
+                    model="gemini-2.5-flash",  # Free-tier model
                     contents=llm_input
                 )
             st.success("AI Response:")
