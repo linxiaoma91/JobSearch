@@ -19,6 +19,7 @@ SHEET_NAME = "Daf-Daz-JobSearch"
 TARGET_URLS = [
     "https://www.uni-jena.de/122166/stellenangebote",
     "https://www.fu-berlin.de/universitaet/beruf-karriere/jobs/wiss/index.html",
+    "https://www.lmu.de/de/die-lmu/arbeiten-an-der-lmu/stellenportal/wissenschaft/"
     # "https://example.com/yet-another-page",
 ]
 
