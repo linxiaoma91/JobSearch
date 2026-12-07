@@ -4,24 +4,47 @@ import requests
 from bs4 import BeautifulSoup
 from google.oauth2.service_account import Credentials
 from google import genai
-from datetime import datetime
+from datetime import datetime, timedelta
 
-# --- Google Sheets Setup ---------------------------------------------------
+# --- Configuration ---------------------------------------------------------
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
 
+SHEET_NAME = "Daf-Daz-JobSearch"
+TARGET_URL = "https://www.uni-jena.de/122166/stellenangebote"
+LLM_PROMPT = "Liste alle Stellenangebote auf, die für Germanisten und Deutschlehrer geeignet sind."
+MODEL_NAME = "gemini-3.5-flash-lite"   # kept from your working code
+COOLDOWN = timedelta(hours=12)
+TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+# --- Google Sheets Setup ---------------------------------------------------
 def get_sheet():
     """Authenticate with Google Sheets using Streamlit secrets."""
     creds_dict = dict(st.secrets["gcp_service_account"])
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     client = gspread.authorize(creds)
-    return client.open("Daf-Daz-JobSearch").sheet1
+    sheet = client.open(SHEET_NAME).sheet1
+    ensure_sheet_headers(sheet)
+    return sheet
+
+
+def ensure_sheet_headers(sheet):
+    """Make sure the sheet has the expected header row."""
+    try:
+        first_row = sheet.row_values(1)
+    except Exception:
+        first_row = []
+    if not first_row:  # completely empty sheet
+        sheet.insert_row(["Timestamp", "Text"], index=1)
+
 
 # --- Gemini LLM Setup ------------------------------------------------------
 def get_gemini_client():
     return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
 
 # --- Web Page Fetcher ------------------------------------------------------
 def fetch_page_text(url: str, max_chars: int = 15000) -> str:
@@ -38,104 +61,127 @@ def fetch_page_text(url: str, max_chars: int = 15000) -> str:
 
     soup = BeautifulSoup(response.text, "html.parser")
 
-    # Remove scripts/styles/nav so we only send meaningful text
     for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "aside"]):
         tag.decompose()
 
     text = soup.get_text(separator="\n")
-    # Collapse blank lines
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     text = "\n".join(lines)
 
-    # Trim to avoid blowing up token limits
     if len(text) > max_chars:
         text = text[:max_chars] + "\n\n[... content truncated ...]"
 
     return text
 
-# --- Streamlit UI ----------------------------------------------------------
-st.title("📝 Text Store & Recall + Web Page Summarizer")
 
-# =========================================================================
-# SECTION 1: Google Sheet functionality
-# =========================================================================
+# --- Helpers ---------------------------------------------------------------
+def parse_timestamp(value):
+    """Convert a sheet cell into a datetime (or None if unparseable)."""
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.strptime(str(value).strip(), TIMESTAMP_FORMAT)
+    except (ValueError, TypeError):
+        return None
+
+
+def get_newest_entry(sheet):
+    """Return (row_dict, datetime) of the newest entry, or (None, None)."""
+    records = sheet.get_all_records()
+    newest_row, newest_time = None, None
+    for row in records:
+        ts = parse_timestamp(row.get("Timestamp"))
+        if ts is None:
+            continue
+        if newest_time is None or ts > newest_time:
+            newest_time, newest_row = ts, row
+    return newest_row, newest_time
+
+
+def format_timedelta(td: timedelta) -> str:
+    total_minutes = max(int(td.total_seconds() // 60), 0)
+    hours, minutes = divmod(total_minutes, 60)
+    if hours:
+        return f"{hours} Std. {minutes} Min."
+    return f"{minutes} Min."
+
+
+# --- Streamlit UI ----------------------------------------------------------
+st.title("📝 Stellenangebote für Germanisten & Deutschlehrer")
+
+# Show a success message once after saving (survives st.rerun)
+if st.session_state.pop("just_updated", False):
+    st.success("Neue Auswertung gespeichert!")
+
 try:
     sheet = get_sheet()
+    newest_row, newest_time = get_newest_entry(sheet)
 
-    st.subheader("🗂️ Google Sheet Store")
-    user_input = st.text_area("Enter the text you want to store:", key="sheet_input")
-    if st.button("💾 Save to Google Sheet"):
-        if user_input.strip():
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            sheet.append_row([timestamp, user_input])
-            st.success("Text saved successfully!")
-        else:
-            st.warning("Please enter some text before saving.")
+    now = datetime.now()
+    can_request = True
+    cooldown_remaining = timedelta(0)
 
-    if st.button("🔄 Recall Stored Text"):
-        records = sheet.get_all_records()
-        if records:
-            st.write("Stored Entries")
-            for row in reversed(records):
-                st.write(f"**{row['Timestamp']}** — {row['Text']}")
-        else:
-            st.info("No entries found in the sheet yet.")
+    if newest_time is not None:
+        age = now - newest_time
+        if age < COOLDOWN:
+            can_request = False
+            cooldown_remaining = COOLDOWN - age
 
-except Exception as e:
-    st.error(f"Google Sheets connection failed: {e}")
+    # ----- Display newest saved entry -------------------------------------
+    st.subheader("📌 Neuester gespeicherter Eintrag")
+    if newest_row is not None:
+        st.caption(f"Gespeichert am {newest_time.strftime(TIMESTAMP_FORMAT)}")
+        st.markdown(newest_row.get("Text", "") or "_(leer)_")
+    else:
+        st.info("Noch keine Einträge in der Tabelle vorhanden.")
 
-st.divider()
+    st.divider()
 
-# =========================================================================
-# SECTION 2: Web Page → LLM
-# =========================================================================
-st.subheader("🤖 Summarize / Ask About a Web Page (Google Gemini)")
+    # ----- Trigger a new request ------------------------------------------
+    st.subheader("🔍 Neue Auswertung")
 
-try:
-    gemini_client = get_gemini_client()
-
-    url_input = st.text_input("Enter a web page URL:", key="url_input")
-    prompt_input = st.text_area(
-        "Prompt (what do you want to know about the page?):",
-        value="Summarize the main points of this page in 5 bullet points.",
-        key="prompt_input",
-    )
-
-    if st.button("✨ Fetch Page & Ask AI"):
-        if not url_input.strip():
-            st.warning("Please enter a URL.")
-        elif not prompt_input.strip():
-            st.warning("Please enter a prompt.")
-        else:
+    if can_request:
+        if st.button("Stellenangebote abrufen & auswerten", type="primary"):
             try:
-                with st.spinner("Fetching page..."):
-                    page_text = fetch_page_text(url_input)
+                with st.spinner("Lade Stellenangebote-Seite..."):
+                    page_text = fetch_page_text(TARGET_URL)
 
                 if not page_text.strip():
-                    st.warning("The page was fetched but no readable text was found.")
+                    st.warning("Die Seite wurde geladen, aber kein lesbarer Text gefunden.")
                 else:
-                    with st.spinner("Asking Gemini..."):
+                    with st.spinner("Frage Gemini..."):
+                        client = get_gemini_client()
                         full_prompt = (
-                            f"{prompt_input}\n\n"
+                            f"{LLM_PROMPT}\n\n"
                             f"--- WEB PAGE CONTENT START ---\n"
                             f"{page_text}\n"
                             f"--- WEB PAGE CONTENT END ---"
                         )
-                        response = gemini_client.models.generate_content(
-                            model="gemini-3.5-flash-lite",
+                        response = client.models.generate_content(
+                            model=MODEL_NAME,
                             contents=full_prompt,
                         )
+                    result_text = (response.text or "").strip()
 
-                    st.success("AI Response:")
-                    st.write(response.text)
-
-                    with st.expander("🔍 View extracted page text"):
-                        st.text(page_text)
+                    if not result_text:
+                        st.warning("Die KI hat keine Antwort geliefert.")
+                    else:
+                        timestamp = now.strftime(TIMESTAMP_FORMAT)
+                        sheet.append_row([timestamp, result_text])
+                        st.session_state["just_updated"] = True
+                        st.rerun()
 
             except requests.exceptions.RequestException as e:
-                st.error(f"Could not fetch the page: {e}")
+                st.error(f"Seite konnte nicht geladen werden: {e}")
             except Exception as e:
-                st.error(f"Something went wrong: {e}")
+                st.error(f"Etwas ist schiefgelaufen: {e}")
+    else:
+        next_possible = (newest_time + COOLDOWN).strftime(TIMESTAMP_FORMAT)
+        st.info(
+            f"Ein neuer Abruf ist erst ab **{next_possible}** möglich "
+            f"(noch {format_timedelta(cooldown_remaining)})."
+        )
+        st.button("Stellenangebote abrufen & auswerten", disabled=True)
 
 except Exception as e:
-    st.error(f"Gemini API connection failed: {e}")
+    st.error(f"Google Sheets connection failed: {e}")
