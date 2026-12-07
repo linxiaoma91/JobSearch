@@ -13,7 +13,15 @@ SCOPES = [
 ]
 
 SHEET_NAME = "Daf-Daz-JobSearch"
-TARGET_URL = "https://www.uni-jena.de/122166/stellenangebote"
+
+# Add / remove URLs here. All of them are fetched and evaluated together
+# and saved as ONE entry under a single timestamp.
+TARGET_URLS = [
+    "https://www.uni-jena.de/122166/stellenangebote",
+    "https://www.goethe.de/de/kar/ovr.cfm",
+    # "https://example.com/yet-another-page",
+]
+
 LLM_PROMPT = "Liste alle Stellenangebote auf, die für Germanisten und Deutschlehrer geeignet sind."
 MODEL_NAME = "gemini-3.5-flash-lite"   # kept from your working code
 COOLDOWN = timedelta(hours=12)
@@ -72,6 +80,42 @@ def fetch_page_text(url: str, max_chars: int = 15000) -> str:
         text = text[:max_chars] + "\n\n[... content truncated ...]"
 
     return text
+
+
+# --- Per-page evaluation ---------------------------------------------------
+def evaluate_page(client, url: str) -> str:
+    """Fetch a URL, ask Gemini about it, and return a labelled markdown section.
+
+    Errors are caught and returned as a short note so one bad URL does not
+    abort the whole run.
+    """
+    header = f"### Quelle: {url}\n"
+    try:
+        page_text = fetch_page_text(url)
+    except requests.exceptions.RequestException as e:
+        return header + f"_Seite konnte nicht geladen werden: {e}_"
+
+    if not page_text.strip():
+        return header + "_Seite geladen, aber kein lesbarer Text gefunden._"
+
+    try:
+        full_prompt = (
+            f"{LLM_PROMPT}\n\n"
+            f"--- WEB PAGE CONTENT START ---\n"
+            f"{page_text}\n"
+            f"--- WEB PAGE CONTENT END ---"
+        )
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=full_prompt,
+        )
+        result_text = (response.text or "").strip()
+    except Exception as e:
+        return header + f"_KI-Auswertung fehlgeschlagen: {e}_"
+
+    if not result_text:
+        return header + "_Keine Antwort von der KI._"
+    return header + result_text
 
 
 # --- Helpers ---------------------------------------------------------------
@@ -140,48 +184,41 @@ try:
     # ----- Trigger a new request ------------------------------------------
     st.subheader("🔍 Neue Auswertung")
 
+    with st.expander("🌐 Zu ladende Seiten", expanded=False):
+        for url in TARGET_URLS:
+            st.write(f"- {url}")
+
     if can_request:
-        if st.button("Stellenangebote abrufen & auswerten", type="primary"):
-            try:
-                with st.spinner("Lade Stellenangebote-Seite..."):
-                    page_text = fetch_page_text(TARGET_URL)
+        if st.button("Seiten abrufen & auswerten", type="primary"):
+            client = get_gemini_client()
+            total = len(TARGET_URLS)
+            results = []
 
-                if not page_text.strip():
-                    st.warning("Die Seite wurde geladen, aber kein lesbarer Text gefunden.")
-                else:
-                    with st.spinner("Frage Gemini..."):
-                        client = get_gemini_client()
-                        full_prompt = (
-                            f"{LLM_PROMPT}\n\n"
-                            f"--- WEB PAGE CONTENT START ---\n"
-                            f"{page_text}\n"
-                            f"--- WEB PAGE CONTENT END ---"
-                        )
-                        response = client.models.generate_content(
-                            model=MODEL_NAME,
-                            contents=full_prompt,
-                        )
-                    result_text = (response.text or "").strip()
+            progress = st.progress(0.0, text="Starte...")
+            for i, url in enumerate(TARGET_URLS, start=1):
+                progress.progress(
+                    (i - 1) / total,
+                    text=f"[{i}/{total}] Lade & werte aus: {url}",
+                )
+                results.append(evaluate_page(client, url))
+            progress.progress(1.0, text="Fertig.")
 
-                    if not result_text:
-                        st.warning("Die KI hat keine Antwort geliefert.")
-                    else:
-                        timestamp = now.strftime(TIMESTAMP_FORMAT)
-                        sheet.append_row([timestamp, result_text])
-                        st.session_state["just_updated"] = True
-                        st.rerun()
+            combined_text = "\n\n".join(results).strip()
 
-            except requests.exceptions.RequestException as e:
-                st.error(f"Seite konnte nicht geladen werden: {e}")
-            except Exception as e:
-                st.error(f"Etwas ist schiefgelaufen: {e}")
+            if not combined_text:
+                st.warning("Es konnte kein Ergebnis erzeugt werden.")
+            else:
+                timestamp = now.strftime(TIMESTAMP_FORMAT)
+                sheet.append_row([timestamp, combined_text])
+                st.session_state["just_updated"] = True
+                st.rerun()
     else:
         next_possible = (newest_time + COOLDOWN).strftime(TIMESTAMP_FORMAT)
         st.info(
             f"Ein neuer Abruf ist erst ab **{next_possible}** möglich "
             f"(noch {format_timedelta(cooldown_remaining)})."
         )
-        st.button("Stellenangebote abrufen & auswerten", disabled=True)
+        st.button("Seiten abrufen & auswerten", disabled=True)
 
 except Exception as e:
     st.error(f"Google Sheets connection failed: {e}")
