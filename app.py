@@ -18,7 +18,7 @@ SHEET_NAME = "Daf-Daz-JobSearch"
 # and saved as ONE entry under a single timestamp.
 TARGET_URLS = [
     "https://www.uni-jena.de/122166/stellenangebote",
-    "https://www.fu-berlin.de/universitaet/beruf-karriere/jobs/wiss/index.html",
+    #"https://www.fu-berlin.de/universitaet/beruf-karriere/jobs/wiss/index.html",
     # "https://example.com/yet-another-page",
 ]
 
